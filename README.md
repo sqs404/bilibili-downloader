@@ -59,6 +59,8 @@ Stream #0:1: Audio: aac (LC), 48000 Hz, stereo, 201 kb/s
 ## 功能特性
 
 - 🖥️ **原生图形界面**：粘贴链接 → 点击解析 → 选择画质 → 一键下载
+- 🔗 **多种输入**：网页链接、b23.tv 分享短链接、av 号、BV 号都能识别
+- 🛡️ **断点续传 / 自动换线**：流下载按 Range 分片续传，单个 CDN 节点超时或断流会自动换备用地址，不再卡死在 0%
 - 🎚️ **双模式下载**：模式一 DASH（8K/4K/HEVC/AV1，需 Cookie 解锁高清）
   与模式二 durl（免登录 720P），界面顶部一键切换
 - 🎚️ **三模式下载**：模式一 DASH（配 Cookie 可 8K/4K）、模式二 durl（免登录 720P）、
@@ -80,7 +82,7 @@ Stream #0:1: Audio: aac (LC), 48000 Hz, stereo, 201 kb/s
 
 双击 **`B站视频高清下载器.exe`**：
 
-1. 粘贴 B 站视频链接（或直接输入 BV 号）
+1. 粘贴 B 站视频链接（支持网页完整链接、b23.tv 分享短链接、av 号，或直接输入 BV 号）
 2. 点击 **解析** — 显示标题、UP主、封面
 3. 选择画质、编码，勾选需要的选项（封面/字幕/全部分P）
 4. 点击 **开始下载**，等待进度条完成
@@ -217,6 +219,8 @@ bilibili-downloader/
 ## 常见问题
 
 - **解析失败**：检查网络，或更新 B 站接口已知变更
+- **放了 `cookies.txt` 还是只有 480P**：请确认导出的是 Netscape 格式；浏览器扩展导出的 HttpOnly Cookie（`SESSDATA` 等）行首带 `#HttpOnly_` 前缀，本程序已能正确识别（旧版会把这类行当注释丢掉，等于没登录）
+- **下载卡住不动**：流 CDN 节点异常时会自动超时并切换备用地址/续传，旧版没有读超时，遇到卡死的节点会一直停在 0%
 - **没有可用 DASH 流**：番剧/地区限制内容需要对应 Cookie 或会员
 - **合并失败**：ffmpeg 已内嵌，通常无需处理。若 exe 所在目录不可写
   （如装在 `Program Files`），程序会自动改用临时目录释放副本
@@ -224,6 +228,9 @@ bilibili-downloader/
 
 ## 变更记录
 
+- **下载稳定性修复**：CDN 节点超时/断流时自动按 Range 续传并轮换备用地址，不再卡死在 0%；单次读取设 25 秒超时
+- **Cookie 登录修复**：正确解析带 `#HttpOnly_` 前缀的 Cookie 行，cookies.txt 里的 SESSDATA 等登录凭据不再被当注释丢掉（此前等于没登录，只能拿 480P）
+- **链接识别增强**：支持 b23.tv 分享短链接、av 号链接与纯 av 号
 - **体积优化到 9.16 MB**（从 197.2 MB 缩减 95.4%）：
   - ffmpeg 改用 `--disable-optimizations --enable-small` 编译，5.3 → 2.89 MB
   - Cargo release 加 `opt-level="z" + lto + codegen-units=1 + strip + panic=abort`，

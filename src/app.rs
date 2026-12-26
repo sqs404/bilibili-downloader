@@ -1,5 +1,5 @@
 //! egui 图形界面
-use crate::bilibili::{parse_bv, Client, VideoInfo};
+use crate::bilibili::{Client, VideoInfo};
 use crate::dl::{self, Codec, Ev, Mode, Task};
 use eframe::egui;
 use std::path::PathBuf;
@@ -215,7 +215,7 @@ impl App {
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<(VideoInfo, Option<Vec<u8>>)> {
                 let client = Client::new();
-                let bvid = parse_bv(&url)?;
+                let bvid = client.resolve_bvid(&url)?;
                 let info = client.get_video_info(&bvid)?;
                 let cover = if info.pic.is_empty() {
                     None
@@ -295,7 +295,7 @@ impl eframe::App for App {
                 ui.label("视频链接:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.url)
-                        .hint_text("https://www.bilibili.com/video/BV... 或直接输入 BV 号")
+                        .hint_text("https://www.bilibili.com/video/BV... / b23.tv 短链接 / BV 号")
                         // 不能用 f32::INFINITY：那样输入框会吃掉整行，
                         // 把「解析」按钮挤到可视区域之外
                         .desired_width(ui.available_width() - 110.0),
@@ -582,4 +582,3 @@ mod tests {
         }
     }
 }
-

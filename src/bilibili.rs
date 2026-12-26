@@ -3,13 +3,21 @@ use anyhow::{anyhow, bail, Context, Result};
 use md5::Digest as _;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Deserialize;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 pub const REFERER: &str = "https://www.bilibili.com/";
+
+/// 建立连接的超时
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 等待响应头的超时
+const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
+/// 单次读取响应体的最大时长。流下载按 Range 分片，每个分片最多读这么久，
+/// 超时后从已下载位置续传，避免被卡死的 CDN 节点无限拖住。
+const BODY_SLICE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// WBI mixin key 重排表（B站前端算法）
 const MIXIN_KEY_ENC_TAB: [usize; 64] = [
@@ -188,7 +196,9 @@ impl Client {
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build();
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(HEADER_TIMEOUT))
+            .timeout_recv_body(Some(BODY_SLICE_TIMEOUT))
             .tls_config(tls)
             .build()
             .into();
@@ -277,6 +287,52 @@ impl Client {
             });
         }
         Ok(info)
+    }
+
+    /// 把用户输入（完整链接 / b23.tv 短链接 / av 号 / BV 号）解析为 BV 号。
+    ///
+    /// B 站分享面板给出的往往是 `https://b23.tv/xxxx` 短链接，里面没有 BV 号，
+    /// 需要跟随跳转后从最终地址（或落地页 HTML）中提取。
+    pub fn resolve_bvid(&self, input: &str) -> Result<String> {
+        let s = input.trim();
+        if let Ok(bv) = parse_bv(s) {
+            return Ok(bv);
+        }
+        if let Some(aid) = parse_aid(s) {
+            let info: VideoInfo = self
+                .api_get(&format!("https://api.bilibili.com/x/web-interface/view?aid={aid}"))?;
+            if let Ok(bv) = parse_bv(&info.bvid) {
+                return Ok(bv);
+            }
+        }
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let mut req = self
+                .agent
+                .get(s)
+                .header("User-Agent", UA)
+                .header("Referer", REFERER);
+            if let Some(c) = &self.cookie {
+                req = req.header("Cookie", c);
+            }
+            let resp = req.call().with_context(|| format!("请求短链接失败: {s}"))?;
+            let final_url = ureq::ResponseExt::get_uri(&resp).to_string();
+            if let Ok(bv) = parse_bv(&final_url) {
+                return Ok(bv);
+            }
+            // 少数落地页只在 HTML 中带 BV 号：只读前 256KB，避免拉大页面
+            let mut body = String::new();
+            let _ = resp
+                .into_body()
+                .into_reader()
+                .take(256 * 1024)
+                .read_to_string(&mut body);
+            if let Ok(bv) = parse_bv(&body) {
+                return Ok(bv);
+            }
+            bail!("链接已跳转，但未找到视频 BV 号（可能是番剧、直播或已失效的链接）: {final_url}");
+        }
+        bail!("无法从输入中识别 BV 号（支持完整链接、b23.tv 短链接或 BV 号，如 BV1xx411c7mD）")
     }
 
     // ---------------------------------------------------------------
@@ -485,51 +541,135 @@ impl Client {
                 urls.push(b.clone());
             }
         }
+        if urls.iter().all(|u| u.is_empty()) {
+            bail!("没有可用的下载地址");
+        }
+        let mut file = std::fs::File::create(path)
+            .with_context(|| format!("无法写入文件 {}", path.display()))?;
+        let mut done: u64 = 0;
+        let mut total: u64 = 0;
         let mut last_err: Option<anyhow::Error> = None;
-        for u in &urls {
-            match self.try_download(u, path, &mut on_progress) {
-                Ok(n) => return Ok(n),
+        // 所有地址轮流尝试；只要还有进展就继续，连续多次「零进展」才判定失败
+        let max_idle = urls.len().max(1) * 2;
+        let mut idle = 0usize;
+        let mut next = 0usize;
+        while idle < max_idle {
+            let url = &urls[next % urls.len()];
+            next += 1;
+            let before = done;
+            match self.fetch_slice(url, &mut file, &mut done, &mut total, &mut on_progress) {
+                Ok(true) => return Ok(done),
+                Ok(false) => {}
                 Err(e) => last_err = Some(e),
             }
+            if done > before {
+                idle = 0;
+            } else {
+                idle += 1;
+            }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("没有可用的下载地址")))
+        Err(last_err.unwrap_or_else(|| anyhow!("下载未完成（已下载 {done}/{} 字节）", total)))
     }
 
-    fn try_download(
+    /// 从 `done` 处发起一次请求并把收到的字节追加进 `file`。
+    ///
+    /// - `Ok(true)`：整个文件已下载完成
+    /// - `Ok(false)`：本次只拿到了一部分（读超时/连接被提前关闭），需从 `done` 续传
+    /// - `Err`：本次没有拿到任何新数据
+    ///
+    /// 关键点：带上 `Range: bytes=<done>-`，如果 CDN 不支持 Range 而回了 200，
+    /// 就清空本地文件从头写，保证不会把完整文件拼接到半截文件后面。
+    fn fetch_slice(
         &self,
         url: &str,
-        path: &Path,
+        file: &mut std::fs::File,
+        done: &mut u64,
+        total: &mut u64,
         on_progress: &mut impl FnMut(u64, u64),
-    ) -> Result<u64> {
+    ) -> Result<bool> {
+        if url.is_empty() {
+            bail!("没有可用的下载地址");
+        }
         let mut req = self
             .agent
             .get(url)
             .header("User-Agent", UA)
             .header("Referer", REFERER);
+        if *done > 0 {
+            req = req.header("Range", format!("bytes={}-", *done));
+        }
         if let Some(c) = &self.cookie {
             req = req.header("Cookie", c);
         }
-        let resp = req.call().with_context(|| format!("连接失败: {}", short_url(url)))?;
-        let total = resp.body().content_length().unwrap_or(0);
-        let mut reader = resp.into_body().into_reader();
-        let mut file = std::fs::File::create(path)
-            .with_context(|| format!("无法写入文件 {}", path.display()))?;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut done: u64 = 0;
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let resp = req
+            .call()
+            .with_context(|| format!("连接失败: {}", short_url(url)))?;
+        let status = resp.status().as_u16();
+        let clen = resp.body().content_length().unwrap_or(0);
+        if status == 206 {
+            // Content-Range: bytes <start>-<end>/<total>，total 可能为 *
+            if let Some(t) = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(content_range_total)
+            {
+                *total = t;
+            } else if *total == 0 && clen > 0 {
+                *total = *done + clen;
             }
-            file.write_all(&buf[..n])?;
-            done += n as u64;
-            on_progress(done, total);
+        } else if status == 200 {
+            // 服务器忽略了 Range，返回完整文件：丢弃已下的半截文件，从头写
+            if *done > 0 {
+                file.set_len(0).with_context(|| format!("无法写入文件: {}", short_url(url)))?;
+                file.seek(SeekFrom::Start(0))?;
+                *done = 0;
+            }
+            if clen > 0 {
+                *total = clen;
+            }
+        } else {
+            bail!("下载失败: 意外的 HTTP 状态码 {status}（{}）", short_url(url));
         }
-        drop(file);
-        if total > 0 && done < total {
-            bail!("传输中断: {done}/{total} 字节");
+
+        let mut reader = resp.into_body().into_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut slice_read: u64 = 0;
+        let mut read_err: Option<std::io::Error> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    file.write_all(&buf[..n])
+                        .with_context(|| format!("写入文件失败: {}", short_url(url)))?;
+                    *done += n as u64;
+                    slice_read += n as u64;
+                    on_progress(*done, *total);
+                }
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
         }
-        Ok(done)
+
+        if *total > 0 && *done >= *total {
+            return Ok(true);
+        }
+        // 未知总长度时，正常读到 EOF 即认为完成
+        if *total == 0 && read_err.is_none() {
+            return Ok(true);
+        }
+        if slice_read == 0 {
+            if let Some(e) = read_err {
+                bail!("读取中断: {e}（已下载 {} / {} 字节）", *done, *total);
+            }
+            if *total > 0 {
+                bail!("传输中断: {}/{} 字节", *done, *total);
+            }
+        }
+        // 有进展但被超时/断线打断：外层会从当前位置继续续传
+        Ok(false)
     }
 }
 
@@ -574,6 +714,38 @@ fn shuffle_key(img_key: &str, sub_key: &str) -> String {
         .collect()
 }
 
+/// 从 Content-Range 响应头（如 `bytes 0-1023/4066561`）中解析文件总长度
+fn content_range_total(v: &str) -> Option<u64> {
+    v.rsplit('/').next().and_then(|t| t.trim().parse::<u64>().ok())
+}
+
+fn take_digits(s: &str) -> Option<u64> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 15 {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// 从 `av123456`、`/video/av123456` 或 `?aid=123456` 中提取 aid
+fn parse_aid(input: &str) -> Option<u64> {
+    let lower = input.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("av") {
+        if let Some(aid) = take_digits(rest) {
+            return Some(aid);
+        }
+    }
+    for marker in ["/video/av", "aid="] {
+        if let Some(i) = lower.find(marker) {
+            if let Some(aid) = take_digits(&lower[i + marker.len()..]) {
+                return Some(aid);
+            }
+        }
+    }
+    None
+}
+
 fn short_url(url: &str) -> String {
     if url.len() > 90 {
         format!("{}...", &url[..90])
@@ -583,7 +755,8 @@ fn short_url(url: &str) -> String {
 }
 
 /// 读取同目录下的 cookies.txt（Netscape 格式）
-fn load_cookies() -> Option<String> {    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+fn load_cookies() -> Option<String> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("cookies.txt"));
@@ -592,23 +765,69 @@ fn load_cookies() -> Option<String> {    let mut candidates: Vec<std::path::Path
     candidates.push(std::path::PathBuf::from("cookies.txt"));
     for p in candidates {
         if let Ok(text) = std::fs::read_to_string(&p) {
-            let mut pairs: Vec<String> = Vec::new();
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let cols: Vec<&str> = line.split('\t').collect();
-                if cols.len() >= 7 {
-                    pairs.push(format!("{}={}", cols[5], cols[6]));
-                }
-            }
-            if !pairs.is_empty() {
-                return Some(pairs.join("; "));
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(cookie) = parse_cookies(&text, now) {
+                return Some(cookie);
             }
         }
     }
     None
+}
+
+/// 把 Netscape 格式的 cookies.txt 文本解析为 Cookie 请求头的值。
+///
+/// 关键点：Chrome/Edge 扩展（如 "Get cookies.txt LOCALLY"）导出的
+/// HttpOnly Cookie（SESSDATA、bili_jct 等登录凭据都是 HttpOnly）行首带
+/// `#HttpOnly_` 前缀。以前这里把所有 `#` 开头的行当注释跳过，
+/// 结果登录 Cookie 几乎全被丢掉，放了 cookies.txt 也拿不到 1080P+。
+///
+/// `now` 为当前 unix 秒，用于跳过已过期的 Cookie（过期为 0 表示会话 Cookie）。
+fn parse_cookies(text: &str, now: u64) -> Option<String> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for raw in text.lines() {
+        let mut line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+            line = rest;
+        } else if line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let name = cols[5].trim();
+        let value = cols[6].trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if let Ok(exp) = cols[4].trim().parse::<u64>() {
+            if exp > 0 && exp <= now {
+                continue;
+            }
+        }
+        if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == name) {
+            slot.1 = value.to_string();
+        } else {
+            pairs.push((name.to_string(), value.to_string()));
+        }
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(
+            pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
 }
 
 // ---------------------------------------------------------------
@@ -664,5 +883,198 @@ mod tests {
         let best = dash.video.iter().max_by_key(|s| s.id).unwrap();
         println!("best quality id={} (期望 80/112/120 等)", best.id);
         assert!(best.id <= 127);
+    }
+
+    #[test]
+    fn test_parse_cookies_keeps_httponly_and_skips_expired() {
+        let now = 1_800_000_000u64;
+        let text = [
+            "# Netscape HTTP Cookie File",
+            "# 注释",
+            "",
+            "#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1900000000\tSESSDATA\tsess%2Cvalue",
+            ".bilibili.com\tTRUE\t/\tFALSE\t1900000000\tbuvid3\tbuvid-value",
+            ".bilibili.com\tTRUE\t/\tFALSE\t1700000000\tbili_jct\texpired-value",
+            ".bilibili.com\tTRUE\t/\tFALSE\t0\tb_nut\tsession-value",
+            ".bilibili.com\tTRUE\t/\tFALSE\t1900000000\tempty\t",
+        ]
+        .join("\n");
+        let c = parse_cookies(&text, now).expect("应解析出 Cookie");
+        assert!(c.contains("SESSDATA=sess%2Cvalue"), "HttpOnly Cookie 被丢掉: {c}");
+        assert!(c.contains("buvid3=buvid-value"));
+        assert!(c.contains("b_nut=session-value"));
+        assert!(!c.contains("bili_jct"), "过期 Cookie 不应发送: {c}");
+        assert!(!c.contains("empty"));
+        assert!(!c.contains("#HttpOnly_"));
+    }
+
+    #[test]
+    fn test_parse_cookies_none_for_only_comments() {
+        assert!(parse_cookies("# Netscape\n# comment\n", 1).is_none());
+    }
+
+    #[test]
+    fn test_parse_aid() {
+        assert_eq!(parse_aid("av314"), Some(314));
+        assert_eq!(parse_aid("AV314"), Some(314));
+        assert_eq!(parse_aid("https://www.bilibili.com/video/av314?p=1"), Some(314));
+        assert_eq!(
+            parse_aid("https://api.bilibili.com/x/web-interface/view?aid=314"),
+            Some(314)
+        );
+        assert_eq!(parse_aid("BV1GJ411x7h7"), None);
+    }
+
+    #[test]
+    fn test_content_range_total() {
+        assert_eq!(content_range_total("bytes 0-1023/4066561"), Some(4066561));
+        assert_eq!(content_range_total("bytes 4000000-4066560/4066561"), Some(4066561));
+        assert_eq!(content_range_total("bytes 0-100/*"), None);
+    }
+
+    /// 真实网络：BV 链接 / av 链接 / 纯 BV 号 都应解析为同一个 BV 号
+    #[test]
+    fn test_resolve_bvid_variants() {
+        let c = Client::new();
+        assert_eq!(c.resolve_bvid("BV1GJ411x7h7").unwrap(), "BV1GJ411x7h7");
+        assert_eq!(
+            c.resolve_bvid("https://www.bilibili.com/video/BV1GJ411x7h7/?spm_id_from=333").unwrap(),
+            "BV1GJ411x7h7"
+        );
+        let by_aid = c.resolve_bvid("https://www.bilibili.com/video/av314").unwrap();
+        assert!(by_aid.starts_with("BV") && by_aid.len() == 12, "av314 解析异常: {by_aid}");
+        assert_eq!(by_aid, "BV1xx411c7XW");
+    }
+
+    /// 起一个极简的本地 HTTP 服务，handler 参数：(请求文本, Range 起始, 第几次请求, 连接)
+    fn mock_server(
+        mut handler: impl FnMut(&str, Option<u64>, usize, &mut std::net::TcpStream) + Send + 'static,
+    ) -> u16 {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut n = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 8192];
+                let k = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..k]).to_string();
+                let range = req.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("range") {
+                        value.trim().strip_prefix("bytes=")?.trim_end_matches('-').parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                });
+                handler(&req, range, n, &mut stream);
+                n += 1;
+            }
+        });
+        port
+    }
+
+    fn mock_head(stream: &mut std::net::TcpStream, status: &str, len: usize, extra: &str) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {len}\r\n{extra}Connection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(head.as_bytes());
+    }
+
+    /// 本地模拟：CDN 中途断流（200 半截 -> 206 半截 -> 206 剩余），应自动 Range 续传拼出完整文件
+    #[test]
+    fn test_download_resumes_after_early_close() {
+        let expected: Vec<u8> = (0..100_000usize).map(|i| (i % 251) as u8).collect();
+        let data = expected.clone();
+        let port = mock_server(move |_req, range, n, s| {
+            let total = data.len();
+            match n {
+                0 => {
+                    mock_head(s, "200 OK", total, "Accept-Ranges: bytes\r\n");
+                    let _ = s.write_all(&data[..30_000]);
+                }
+                1 => {
+                    let start = range.unwrap_or(0) as usize;
+                    mock_head(
+                        s,
+                        "206 Partial Content",
+                        total - start,
+                        &format!("Content-Range: bytes {start}-{}/{total}\r\n", total - 1),
+                    );
+                    let half = start + (total - start) / 2;
+                    let _ = s.write_all(&data[start..half]);
+                }
+                _ => {
+                    let start = range.unwrap_or(0) as usize;
+                    mock_head(
+                        s,
+                        "206 Partial Content",
+                        total - start,
+                        &format!("Content-Range: bytes {start}-{}/{total}\r\n", total - 1),
+                    );
+                    let _ = s.write_all(&data[start..]);
+                }
+            }
+        });
+        let c = Client::new();
+        let path = std::env::temp_dir().join(format!("bili_mock_resume_{}.bin", std::process::id()));
+        let n = c
+            .download_to_file(&format!("http://127.0.0.1:{port}/resume"), &[], &path, |_, _| {})
+            .expect("中断后应能续传完成");
+        assert_eq!(n as usize, expected.len());
+        assert_eq!(std::fs::read(&path).unwrap(), expected, "续传拼接内容不一致");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 本地模拟：CDN 不支持 Range（续传请求仍返回 200 完整文件），应丢弃半截文件重新下载，不能重复拼接
+    #[test]
+    fn test_download_restarts_when_server_ignores_range() {
+        let expected: Vec<u8> = (0..60_000usize).map(|i| (i % 239) as u8).collect();
+        let data = expected.clone();
+        let port = mock_server(move |_req, _range, n, s| {
+            let total = data.len();
+            mock_head(s, "200 OK", total, "");
+            if n == 0 {
+                let _ = s.write_all(&data[..20_000]);
+            } else {
+                let _ = s.write_all(&data);
+            }
+        });
+        let c = Client::new();
+        let path = std::env::temp_dir().join(format!("bili_mock_norange_{}.bin", std::process::id()));
+        let n = c
+            .download_to_file(&format!("http://127.0.0.1:{port}/norange"), &[], &path, |_, _| {})
+            .expect("应能识别 200 并重新下载");
+        assert_eq!(n as usize, expected.len());
+        assert_eq!(std::fs::read(&path).unwrap(), expected, "文件被重复拼接");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 主地址连接失败时应自动切到备用地址
+    #[test]
+    fn test_download_falls_back_to_backup_when_primary_dead() {
+        let expected: Vec<u8> = (0..4096usize).map(|i| (i % 13) as u8).collect();
+        let data = expected.clone();
+        let port = mock_server(move |_req, _range, _n, s| {
+            mock_head(s, "200 OK", data.len(), "");
+            let _ = s.write_all(&data);
+        });
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let c = Client::new();
+        let path = std::env::temp_dir().join(format!("bili_mock_backup_{}.bin", std::process::id()));
+        let n = c
+            .download_to_file(
+                &format!("http://127.0.0.1:{dead_port}/dead"),
+                &[format!("http://127.0.0.1:{port}/backup")],
+                &path,
+                |_, _| {},
+            )
+            .expect("主地址不可用时应回退到备用地址");
+        assert_eq!(n as usize, expected.len());
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        let _ = std::fs::remove_file(&path);
     }
 }
